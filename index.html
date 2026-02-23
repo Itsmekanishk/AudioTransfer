@@ -218,8 +218,8 @@
 <body>
 
     <header>
-        <h1>ULTRASOUND MODEM</h1>
-        <p class="subtitle">Fast Inaudible Data Transfer</p>
+        <h1>AUDIBLE MODEM</h1>
+        <p class="subtitle">Reliable Audible Data Transfer</p>
     </header>
 
     <!-- MAIN MENU SCREEN -->
@@ -239,7 +239,7 @@
             
             <canvas id="txCanvasPreview" width="32" height="32" style="width: 64px; height: 64px; border: 1px solid #333; display: none; image-rendering: pixelated;"></canvas>
 
-            <button class="action-btn" id="btnSend">Broadcast Ultrasound Data</button>
+            <button class="action-btn" id="btnSend">Broadcast Audible Data</button>
         </div>
         <button class="back-btn" onclick="navTo('menu')">← Back to Menu</button>
     </div>
@@ -270,17 +270,17 @@
            1. FSK CONFIGURATION & MFSK FREQUENCIES
            ========================================================================= */
         const FREQS = {
-            START: 15500, // Sync Start
-            CLK0:  15700, // Clock A
-            CLK1:  15900, // Clock B
-            DATA: [16100, 16300, 16500, 16700, 16900, 17100, 17300, 17500,
-                   17700, 17900, 18100, 18300, 18500, 18700, 18900, 19100], // 16-FSK Data
-            END:   19300  // Sync End
+            START: 1000, // Sync Start
+            CLK0:  1200, // Clock A
+            CLK1:  1400, // Clock B
+            DATA: [1600, 1700, 1800, 1900, 2000, 2100, 2200, 2300,
+                   2400, 2500, 2600, 2700, 2800, 2900, 3000, 3100], // 16-FSK Data
+            END:   3300  // Sync End
         };
 
-        const SYMBOL_MS = 60; 
-        const SYMBOL_SEC = 0.06;
-        const MAG_THRESHOLD = 35; // Threshold for Goertzel magnitude
+        const SYMBOL_MS = 100; // Slower symbol rate for hardware reverberation tolerance
+        const SYMBOL_SEC = 0.1;
+        const MAG_THRESHOLD = 50; // Threshold for Goertzel magnitude in audible range
 
         /* =========================================================================
            2. GLOBAL VARIABLES & LOGGING
@@ -314,7 +314,7 @@
         function playTone(ctx, freq, time, duration) {
             const osc = ctx.createOscillator();
             const gain = ctx.createGain();
-            osc.type = 'sine';
+            osc.type = 'sine'; // Sine waves are best for FSK detection, even in audible range
             osc.frequency.value = freq;
             
             // Envelope to avoid popping sounds
@@ -373,11 +373,11 @@
             
             let totalTime = Math.round(t - now);
             document.getElementById('btnSend').innerText = `Broadcasting...`;
-            log(`Transmitting packet... ETA: ${totalTime}s`);
+            log(`Transmitting audible packet... ETA: ${totalTime}s`);
             
             setTimeout(() => {
                 document.getElementById('btnSend').disabled = false;
-                document.getElementById('btnSend').innerText = "Broadcast Ultrasound Data";
+                document.getElementById('btnSend').innerText = "Broadcast Audible Data";
             }, (t - now) * 1000);
         }
 
@@ -436,23 +436,24 @@
             
             visualizerMags = [magStart, magClk0, magClk1, ...dataMags, magEnd];
             
+            // Audible tones can have more room reverb, enforce slightly stricter thresholds
             let detectedClock = -1;
             if(magClk0 > MAG_THRESHOLD && magClk0 > magClk1 * 1.5) detectedClock = 0;
             if(magClk1 > MAG_THRESHOLD && magClk1 > magClk0 * 1.5) detectedClock = 1;
 
             if(rxState === 'IDLE') {
-                if(magStart > MAG_THRESHOLD) {
+                if(magStart > MAG_THRESHOLD*1.5) { // Need strong sync tone
                     rxState = 'RECEIVING';
                     decodedNibbles = [];
                     lastClock = 0;
                     currentSymbolMags.fill(0);
-                    log("Transmission started... Lock acquired.");
+                    log("Audible transmission started... Lock acquired.");
                     document.getElementById('rxOutputText').innerText = "Receiving stream...";
                     document.getElementById('rxCanvasOutput').style.display = 'none';
                     document.getElementById('rxOutputText').style.display = 'block';
                 }
             } else if (rxState === 'RECEIVING') {
-                if(magEnd > MAG_THRESHOLD) {
+                if(magEnd > MAG_THRESHOLD*1.5) {
                     if(detectedClock !== -1 && detectedClock !== lastClock) commitSymbol();
                     rxState = 'IDLE';
                     processPayload(decodedNibbles);
@@ -475,7 +476,7 @@
             if (audioCtxRX.state === 'suspended') await audioCtxRX.resume();
 
             try {
-                // Disable all processing (echo cancellation etc) to prevent ultrasound from being filtered
+                // For audible tones, it's safer to disable OS interference
                 const stream = await navigator.mediaDevices.getUserMedia({
                     audio: { echoCancellation: false, autoGainControl: false, noiseSuppression: false }
                 });
@@ -503,9 +504,9 @@
                 isListening = true;
                 document.getElementById('btnListen').disabled = true;
                 document.getElementById('btnStopListen').disabled = false;
-                document.getElementById('rxOutputText').innerText = "Listening for ultrasound...";
+                document.getElementById('rxOutputText').innerText = "Listening for audible tones...";
                 
-                log(`Ear active. Ready to receive.`);
+                log(`Ear active. Ready to receive audible data.`);
                 rxVisualizer.width = rxVisualizer.clientWidth;
                 rxVisualizer.height = rxVisualizer.clientHeight;
                 drawVisualizer(); 
@@ -556,7 +557,7 @@
            ========================================================================= */
         function processPayload(nibbles) {
             if(nibbles.length < 4) {
-                log("<span style='color:var(--error)'>Decode Failed: Packet incomplete.</span>");
+                log("<span style='color:var(--error)'>Decode Failed: Packet incomplete. Check mic volume.</span>");
                 document.getElementById('rxOutputText').innerText = "Decode failed. Packet too short.";
                 return;
             }
@@ -573,7 +574,7 @@
             for(let b of bytes) calcChecksum ^= b;
             
             if(calcChecksum !== expectedChecksum) {
-                log("<span style='color:var(--error)'>Warning: Checksum mismatch! Corrupt data.</span>");
+                log("<span style='color:var(--error)'>Warning: Checksum mismatch! Corrupt audible data.</span>");
             } else {
                 log("<span style='color:var(--success)'>Checksum Verified! Data intact.</span>");
             }
@@ -585,9 +586,13 @@
             let payloadBytes = bytes.slice(3, 3 + payloadLen);
 
             if (typeFlag === 0) {
-                const text = new TextDecoder().decode(new Uint8Array(payloadBytes));
-                document.getElementById('rxOutputText').innerText = text;
-                log(`<span style='color:var(--success)'>SUCCESS: Decoded text message.</span>`);
+                try {
+                    const text = new TextDecoder("utf-8", {fatal:true}).decode(new Uint8Array(payloadBytes));
+                    document.getElementById('rxOutputText').innerText = text;
+                    log(`<span style='color:var(--success)'>SUCCESS: Decoded text message.</span>`);
+                } catch(e) {
+                    document.getElementById('rxOutputText').innerText = "Failed encoding texts.. corrupted bits";
+                }
             } else if (typeFlag === 1) {
                 const canvasOut = document.getElementById('rxCanvasOutput');
                 const ctxOut = canvasOut.getContext('2d');
@@ -679,7 +684,6 @@
 
         document.getElementById('btnListen').addEventListener('click', startListening);
         document.getElementById('btnStopListen').addEventListener('click', stopListening);
-
 
     </script>
 </body>
