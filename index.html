@@ -278,9 +278,9 @@
             END:   3300  // Sync End
         };
 
-        const SYMBOL_MS = 100; // Slower symbol rate for hardware reverberation tolerance
-        const SYMBOL_SEC = 0.1;
-        const MAG_THRESHOLD = 50; // Threshold for Goertzel magnitude in audible range
+        const SYMBOL_MS = 150; // Slower symbol rate for hardware reverberation tolerance
+        const SYMBOL_SEC = 0.15;
+        const MAG_THRESHOLD = 30; // LOWER THRESHOLD to pick up quieter signals
 
         /* =========================================================================
            2. GLOBAL VARIABLES & LOGGING
@@ -314,13 +314,15 @@
         function playTone(ctx, freq, time, duration) {
             const osc = ctx.createOscillator();
             const gain = ctx.createGain();
-            osc.type = 'sine'; // Sine waves are best for FSK detection, even in audible range
+            
+            // USE SQUARE WAVE for significantly louder, more piercing transmission
+            osc.type = 'square'; 
             osc.frequency.value = freq;
             
-            // Envelope to avoid popping sounds
+            // MUCH LOUDER gain (1.0 is max before clipping)
             gain.gain.setValueAtTime(0, time);
-            gain.gain.linearRampToValueAtTime(0.5, time + 0.005);
-            gain.gain.setValueAtTime(0.5, time + duration - 0.005);
+            gain.gain.linearRampToValueAtTime(1.0, time + 0.005);
+            gain.gain.setValueAtTime(1.0, time + duration - 0.005);
             gain.gain.linearRampToValueAtTime(0, time + duration);
             
             osc.connect(gain);
@@ -419,6 +421,10 @@
             }
             if(maxIdx !== -1 && maxMag > MAG_THRESHOLD) {
                 decodedNibbles.push(maxIdx);
+            } else {
+                 // Push a dummy 0 to keep alignment if we drop a bit in loud environments
+                 decodedNibbles.push(0);
+                 log("<span style='color:#ffaa00'>Warning: Weak signal or dropped bit.</span>");
             }
         }
 
@@ -438,11 +444,12 @@
             
             // Audible tones can have more room reverb, enforce slightly stricter thresholds
             let detectedClock = -1;
-            if(magClk0 > MAG_THRESHOLD && magClk0 > magClk1 * 1.5) detectedClock = 0;
-            if(magClk1 > MAG_THRESHOLD && magClk1 > magClk0 * 1.5) detectedClock = 1;
+            // Relaxed clock detection factor from 1.5x down to 1.1x to tolerate room reverb overlapping clocks
+            if(magClk0 > MAG_THRESHOLD && magClk0 > magClk1 * 1.1) detectedClock = 0;
+            if(magClk1 > MAG_THRESHOLD && magClk1 > magClk0 * 1.1) detectedClock = 1;
 
             if(rxState === 'IDLE') {
-                if(magStart > MAG_THRESHOLD*1.5) { // Need strong sync tone
+                if(magStart > MAG_THRESHOLD) { // Lowered sync threshold
                     rxState = 'RECEIVING';
                     decodedNibbles = [];
                     lastClock = 0;
@@ -453,7 +460,7 @@
                     document.getElementById('rxOutputText').style.display = 'block';
                 }
             } else if (rxState === 'RECEIVING') {
-                if(magEnd > MAG_THRESHOLD*1.5) {
+                if(magEnd > MAG_THRESHOLD) {
                     if(detectedClock !== -1 && detectedClock !== lastClock) commitSymbol();
                     rxState = 'IDLE';
                     processPayload(decodedNibbles);
@@ -476,9 +483,13 @@
             if (audioCtxRX.state === 'suspended') await audioCtxRX.resume();
 
             try {
-                // For audible tones, it's safer to disable OS interference
+                // For audible tones across devices, let the OS handle some noise suppression it's usually better than raw mic in loud rooms
                 const stream = await navigator.mediaDevices.getUserMedia({
-                    audio: { echoCancellation: false, autoGainControl: false, noiseSuppression: false }
+                    audio: { 
+                        echoCancellation: false, 
+                        autoGainControl: true, // AutoGain helps pick up quiet phones
+                        noiseSuppression: false 
+                    }
                 });
 
                 streamSrc = audioCtxRX.createMediaStreamSource(stream);
@@ -684,6 +695,7 @@
 
         document.getElementById('btnListen').addEventListener('click', startListening);
         document.getElementById('btnStopListen').addEventListener('click', stopListening);
+
 
     </script>
 </body>
