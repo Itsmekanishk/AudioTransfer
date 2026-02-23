@@ -265,45 +265,42 @@
     </div>
 
     <script>
-        /* =========================================================================
-           UI NAVIGATION LOGIC
-           ========================================================================= */
-        function navTo(target) {
-            document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
-            document.getElementById('screen-' + target).classList.add('active');
-            
-            // Stop listening if we navigate away from RX
-            if (target !== 'rx' && isListening) {
-                stopListening();
-            }
-        }
 
         /* =========================================================================
-           1. DSP CONFIGURATION (THE "JIBBERISH" FREQUENCIES)
+           1. FSK CONFIGURATION & MFSK FREQUENCIES
            ========================================================================= */
-        // Fast, inaudible (Ultrasound) frequencies
-        const FREQ_SYNC  = 18000; // Preamble Tone
-        const FREQ_0     = 18500; // Tone for '0'
-        const FREQ_1     = 19000; // Tone for '1'
-        
-        // Fast timing for rapid transmission
-        const BIT_DURATION = 0.04; 
-        const SYNC_DURATION = 0.2; 
+        const FREQS = {
+            START: 15500, // Sync Start
+            CLK0:  15700, // Clock A
+            CLK1:  15900, // Clock B
+            DATA: [16100, 16300, 16500, 16700, 16900, 17100, 17300, 17500,
+                   17700, 17900, 18100, 18300, 18500, 18700, 18900, 19100], // 16-FSK Data
+            END:   19300  // Sync End
+        };
 
-        const FFT_SIZE = 1024; // smaller FFT size for faster temporal resolution
-        const MAG_THRESHOLD = 80; // lower threshold for ultrasound
+        const SYMBOL_MS = 60; 
+        const SYMBOL_SEC = 0.06;
+        const MAG_THRESHOLD = 35; // Threshold for Goertzel magnitude
 
         /* =========================================================================
            2. GLOBAL VARIABLES & LOGGING
            ========================================================================= */
         let audioCtxTX = null;
         let audioCtxRX = null;
-        let analyser = null;
+        let scriptNode = null;
+        let streamSrc = null;
         let isListening = false;
+        let preparedImageBytes = null;
         
         const logBox = document.getElementById('logBox');
         const rxVisualizer = document.getElementById('rxVisualizer');
         const canvasCtx = rxVisualizer.getContext('2d');
+
+        function navTo(target) {
+            document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
+            document.getElementById('screen-' + target).classList.add('active');
+            if (target !== 'rx' && isListening) stopListening();
+        }
 
         function log(msg) {
             const time = new Date().toLocaleTimeString();
@@ -312,121 +309,72 @@
         }
 
         /* =========================================================================
-           3. ERROR CORRECTION (HAMMING 7,4 CODE)
+           3. MFSK TRANSMITTER (Audio Buffer Synthesis)
            ========================================================================= */
-        function hammingEncode(nibble) {
-            const d1 = nibble[0], d2 = nibble[1], d3 = nibble[2], d4 = nibble[3];
-            const p1 = d1 ^ d2 ^ d4;
-            const p2 = d1 ^ d3 ^ d4;
-            const p3 = d2 ^ d3 ^ d4;
-            return [p1, p2, d1, p3, d2, d3, d4];
-        }
-
-        function hammingDecode(block) {
-            let out = [...block];
-            const p1 = out[0], p2 = out[1], d1 = out[2], p3 = out[3], d2 = out[4], d3 = out[5], d4 = out[6];
-            const s1 = p1 ^ d1 ^ d2 ^ d4;
-            const s2 = p2 ^ d1 ^ d3 ^ d4;
-            const s3 = p3 ^ d2 ^ d3 ^ d4;
-            const syndrome = (s3 << 2) | (s2 << 1) | s1; 
-
-            if (syndrome > 0) {
-                out[syndrome - 1] ^= 1; // Auto-correct the bit
-            }
-            return [out[2], out[4], out[5], out[6]];
-        }
-
-        function createPayloadBits(typeFlag, dataBytes) {
-            const len = dataBytes.length;
-            const header = new Uint8Array([typeFlag, (len >> 8) & 0xFF, len & 0xFF]);
-            const rawBytes = new Uint8Array(header.length + dataBytes.length);
-            rawBytes.set(header, 0);
-            rawBytes.set(dataBytes, header.length);
-
-            const rawBits = [];
-            for (let i = 0; i < rawBytes.length; i++) {
-                for (let b = 7; b >= 0; b--) {
-                    rawBits.push((rawBytes[i] >> b) & 1);
-                }
-            }
-
-            const encodedBits = [];
-            for (let i = 0; i < rawBits.length; i += 4) {
-                const nibble = rawBits.slice(i, i + 4);
-                while(nibble.length < 4) nibble.push(0); 
-                encodedBits.push(...hammingEncode(nibble));
-            }
-            return encodedBits;
-        }
-
-        function decodePayloadBits(encodedBits) {
-            const rawBits = [];
-            for (let i = 0; i < encodedBits.length; i += 7) {
-                const block = encodedBits.slice(i, i + 7);
-                if (block.length < 7) break;
-                rawBits.push(...hammingDecode(block));
-            }
-
-            const rawBytes = [];
-            for (let i = 0; i < rawBits.length; i += 8) {
-                let byte = 0;
-                for (let b = 0; b < 8; b++) {
-                    if (i + b < rawBits.length) byte = (byte << 1) | rawBits[i + b];
-                }
-                rawBytes.push(byte);
-            }
-            return new Uint8Array(rawBytes);
-        }
-
-        /* =========================================================================
-           4. TRANSMITTER LOGIC (Formant "Jibberish" Synthesizer)
-           ========================================================================= */
-        function scheduleSyllable(ctx, time, freq, isSync) {
+        function playTone(ctx, freq, time, duration) {
             const osc = ctx.createOscillator();
             const gain = ctx.createGain();
-
-            // Use sine wave for pure tones (less noise/harmonics)
             osc.type = 'sine';
-
-            const duration = isSync ? SYNC_DURATION : BIT_DURATION;
-
-            // Flat pitch for better FFT detection
-            osc.frequency.setValueAtTime(freq, time);
-
-            // Amplitude envelope to prevent popping sounds at boundaries
+            osc.frequency.value = freq;
+            
+            // Envelope to avoid popping sounds
             gain.gain.setValueAtTime(0, time);
-            gain.gain.linearRampToValueAtTime(1, time + (duration * 0.1));
-            gain.gain.setValueAtTime(1, time + (duration * 0.8));
+            gain.gain.linearRampToValueAtTime(0.5, time + 0.005);
+            gain.gain.setValueAtTime(0.5, time + duration - 0.005);
             gain.gain.linearRampToValueAtTime(0, time + duration);
-
+            
             osc.connect(gain);
             gain.connect(ctx.destination);
-
             osc.start(time);
             osc.stop(time + duration);
         }
 
-        async function transmitJibberishSignal(bits) {
+        async function transmitProtocol(payloadBytes, isText) {
             if (!audioCtxTX) audioCtxTX = new (window.AudioContext || window.webkitAudioContext)();
             if (audioCtxTX.state === 'suspended') await audioCtxTX.resume();
 
-            const now = audioCtxTX.currentTime;
-            let t = now + 0.2; 
-
-            // 1. Play Preamble/Sync Syllable
-            scheduleSyllable(audioCtxTX, t, FREQ_SYNC, true);
-            t += SYNC_DURATION;
-
-            // 2. Play Data Syllables sequentially
-            for (let i = 0; i < bits.length; i++) {
-                const freq = bits[i] === 1 ? FREQ_1 : FREQ_0;
-                scheduleSyllable(audioCtxTX, t, freq, false);
-                t += BIT_DURATION;
+            let typeFlag = isText ? 0 : 1;
+            let lenBytes = [ (payloadBytes.length >> 8) & 0xFF, payloadBytes.length & 0xFF ];
+            let fullPayload = [typeFlag, ...lenBytes, ...payloadBytes]; // array
+            
+            let checksum = 0;
+            for(let b of fullPayload) checksum ^= b;
+            fullPayload.push(checksum);
+            
+            let nibbles = [];
+            for(let b of fullPayload) {
+                nibbles.push(b >> 4);
+                nibbles.push(b & 0x0F);
             }
 
-            const totalTime = Math.round(t - now);
-            document.getElementById('btnSend').innerText = `Broadcasting... (${totalTime}s)`;
-
+            const now = audioCtxTX.currentTime;
+            let t = now + 0.1;
+            
+            // Preamble: START + CLK0
+            playTone(audioCtxTX, FREQS.START, t, SYMBOL_SEC * 2);
+            playTone(audioCtxTX, FREQS.CLK0, t, SYMBOL_SEC * 2);
+            t += SYMBOL_SEC * 2;
+            
+            // Data Payload (16-FSK + Alternating Clock)
+            for(let i=0; i<nibbles.length; i++) {
+                let clkFreq = (i % 2 === 0) ? FREQS.CLK1 : FREQS.CLK0; 
+                let dataFreq = FREQS.DATA[nibbles[i]];
+                
+                playTone(audioCtxTX, clkFreq, t, SYMBOL_SEC);
+                playTone(audioCtxTX, dataFreq, t, SYMBOL_SEC);
+                t += SYMBOL_SEC;
+            }
+            
+            // End: END + Opposite Clock
+            let endClk = (nibbles.length % 2 === 0) ? FREQS.CLK1 : FREQS.CLK0;
+            playTone(audioCtxTX, FREQS.END, t, SYMBOL_SEC * 2);
+            playTone(audioCtxTX, endClk, t, SYMBOL_SEC * 2);
+            t += SYMBOL_SEC * 2;
+            
+            let totalTime = Math.round(t - now);
+            document.getElementById('btnSend').innerText = `Broadcasting...`;
+            log(`Transmitting packet... ETA: ${totalTime}s`);
+            
             setTimeout(() => {
                 document.getElementById('btnSend').disabled = false;
                 document.getElementById('btnSend').innerText = "Broadcast Ultrasound Data";
@@ -434,15 +382,92 @@
         }
 
         /* =========================================================================
-           5. RECEIVER LOGIC (FFT Feature Extraction)
+           4. RECEIVER LOGIC & GOERTZEL FILTER 
            ========================================================================= */
-        function getMagnitude(dataArray, centerBin) {
-            let max = 0;
-            // Check adjacent bins due to spectral leakage from our sliding pitch envelopes
-            for (let i = centerBin - 2; i <= centerBin + 2; i++) {
-                if (dataArray[i] > max) max = dataArray[i];
+        function goertzel(samples, freq, sampleRate) {
+            let k = Math.round(0.5 + (samples.length * freq / sampleRate));
+            let omega = (2.0 * Math.PI * k) / samples.length;
+            let cosine = Math.cos(omega);
+            let sine = Math.sin(omega);
+            let coeff = 2.0 * cosine;
+            let q0 = 0, q1 = 0, q2 = 0;
+            
+            for (let i = 0; i < samples.length; i++) {
+                q0 = coeff * q1 - q2 + samples[i];
+                q2 = q1;
+                q1 = q0;
             }
-            return max;
+            let real = (q1 - q2 * cosine);
+            let imag = (q2 * sine);
+            return Math.sqrt(real * real + imag * imag);
+        }
+
+        let rxState = 'IDLE';
+        let lastClock = -1;
+        let currentSymbolMags = new Array(16).fill(0);
+        let decodedNibbles = [];
+        let visualizerMags = new Array(20).fill(0);
+
+        function commitSymbol() {
+            let maxMag = 0;
+            let maxIdx = -1;
+            for(let i=0; i<16; i++) {
+                if(currentSymbolMags[i] > maxMag) {
+                    maxMag = currentSymbolMags[i];
+                    maxIdx = i;
+                }
+            }
+            if(maxIdx !== -1 && maxMag > MAG_THRESHOLD) {
+                decodedNibbles.push(maxIdx);
+            }
+        }
+
+        const CHUNK_SIZE = 1024;
+        let audioBuffer = new Float32Array(0);
+
+        function processAudioChunk(chunk, sampleRate) {
+            let magStart = goertzel(chunk, FREQS.START, sampleRate);
+            let magClk0 = goertzel(chunk, FREQS.CLK0, sampleRate);
+            let magClk1 = goertzel(chunk, FREQS.CLK1, sampleRate);
+            let magEnd = goertzel(chunk, FREQS.END, sampleRate);
+            
+            let dataMags = [];
+            for(let i=0; i<16; i++) dataMags.push(goertzel(chunk, FREQS.DATA[i], sampleRate));
+            
+            visualizerMags = [magStart, magClk0, magClk1, ...dataMags, magEnd];
+            
+            let detectedClock = -1;
+            if(magClk0 > MAG_THRESHOLD && magClk0 > magClk1 * 1.5) detectedClock = 0;
+            if(magClk1 > MAG_THRESHOLD && magClk1 > magClk0 * 1.5) detectedClock = 1;
+
+            if(rxState === 'IDLE') {
+                if(magStart > MAG_THRESHOLD) {
+                    rxState = 'RECEIVING';
+                    decodedNibbles = [];
+                    lastClock = 0;
+                    currentSymbolMags.fill(0);
+                    log("Transmission started... Lock acquired.");
+                    document.getElementById('rxOutputText').innerText = "Receiving stream...";
+                    document.getElementById('rxCanvasOutput').style.display = 'none';
+                    document.getElementById('rxOutputText').style.display = 'block';
+                }
+            } else if (rxState === 'RECEIVING') {
+                if(magEnd > MAG_THRESHOLD) {
+                    if(detectedClock !== -1 && detectedClock !== lastClock) commitSymbol();
+                    rxState = 'IDLE';
+                    processPayload(decodedNibbles);
+                    log("Transmission ended.");
+                } else {
+                    if(detectedClock !== -1) {
+                        if(detectedClock !== lastClock) {
+                            commitSymbol();
+                            lastClock = detectedClock;
+                            currentSymbolMags.fill(0);
+                        }
+                        for(let i=0; i<16; i++) currentSymbolMags[i] += dataMags[i];
+                    }
+                }
+            }
         }
 
         async function startListening() {
@@ -450,26 +475,40 @@
             if (audioCtxRX.state === 'suspended') await audioCtxRX.resume();
 
             try {
-                // Requesting mic. Disable noise suppression because it filters out steady synth tones.
+                // Disable all processing (echo cancellation etc) to prevent ultrasound from being filtered
                 const stream = await navigator.mediaDevices.getUserMedia({
                     audio: { echoCancellation: false, autoGainControl: false, noiseSuppression: false }
                 });
 
-                const source = audioCtxRX.createMediaStreamSource(stream);
-                analyser = audioCtxRX.createAnalyser();
-                analyser.fftSize = FFT_SIZE;
-                analyser.smoothingTimeConstant = 0.0; // No smoothing for fast bits
-                source.connect(analyser);
+                streamSrc = audioCtxRX.createMediaStreamSource(stream);
+                scriptNode = audioCtxRX.createScriptProcessor(4096, 1, 1);
+                
+                scriptNode.onaudioprocess = function(e) {
+                    let input = e.inputBuffer.getChannelData(0);
+                    let newBuffer = new Float32Array(audioBuffer.length + input.length);
+                    newBuffer.set(audioBuffer);
+                    newBuffer.set(input, audioBuffer.length);
+                    audioBuffer = newBuffer;
+
+                    while(audioBuffer.length >= CHUNK_SIZE) {
+                        const chunk = audioBuffer.slice(0, CHUNK_SIZE);
+                        audioBuffer = audioBuffer.slice(CHUNK_SIZE);
+                        processAudioChunk(chunk, audioCtxRX.sampleRate);
+                    }
+                };
+
+                streamSrc.connect(scriptNode);
+                scriptNode.connect(audioCtxRX.destination);
 
                 isListening = true;
                 document.getElementById('btnListen').disabled = true;
                 document.getElementById('btnStopListen').disabled = false;
                 document.getElementById('rxOutputText').innerText = "Listening for ultrasound...";
-                document.getElementById('rxOutputText').style.display = 'block';
-                document.getElementById('rxCanvasOutput').style.display = 'none';
                 
-                log(`Ear active. Waiting for Sync Syllable (${FREQ_SYNC}Hz)...`);
-                runReceiverLoop();
+                log(`Ear active. Ready to receive.`);
+                rxVisualizer.width = rxVisualizer.clientWidth;
+                rxVisualizer.height = rxVisualizer.clientHeight;
+                drawVisualizer(); 
             } catch (err) {
                 log(`Microphone Error: ${err.message}`);
                 alert("Microphone access is required to receive data.");
@@ -478,159 +517,107 @@
 
         function stopListening() {
             isListening = false;
+            // Provide dummy buffer to flush
+            processAudioChunk(new Float32Array(CHUNK_SIZE), 48000); 
+            if (scriptNode) scriptNode.disconnect();
+            if (streamSrc) streamSrc.disconnect();
             document.getElementById('btnListen').disabled = false;
             document.getElementById('btnStopListen').disabled = true;
             log("Stopped listening.");
         }
 
-        let rxState = 'IDLE';
-        let nextSampleTime = 0;
-        let receivedBits = [];
-
-        function runReceiverLoop() {
-            if (!isListening) return;
-            requestAnimationFrame(runReceiverLoop);
-
-            const dataArray = new Uint8Array(analyser.frequencyBinCount);
-            analyser.getByteFrequencyData(dataArray);
-
-            const sr = audioCtxRX.sampleRate;
-            const now = audioCtxRX.currentTime;
-
-            // FFT Bins calculation based on Hardware Sample Rate
-            const binSync = Math.round((FREQ_SYNC * FFT_SIZE) / sr);
-            const bin0    = Math.round((FREQ_0 * FFT_SIZE) / sr);
-            const bin1    = Math.round((FREQ_1 * FFT_SIZE) / sr);
-
-            const magSync = getMagnitude(dataArray, binSync);
-            const mag0    = getMagnitude(dataArray, bin0);
-            const mag1    = getMagnitude(dataArray, bin1);
-
-            drawVisualizer(dataArray, sr);
-
-            // STATE MACHINE
-            if (rxState === 'IDLE') {
-                if (magSync > MAG_THRESHOLD) {
-                    rxState = 'SYNC_DETECTED';
-                    log("Sync detected! Bracing for data...");
-                }
-            } 
-            else if (rxState === 'SYNC_DETECTED') {
-                if (magSync < MAG_THRESHOLD - 20) {
-                    // Sync finished. Start sampling bits.
-                    rxState = 'RECEIVING';
-                    receivedBits = [];
-                    // Sample slightly delayed to hit the peak of the bit's envelope attack
-                    nextSampleTime = now + (BIT_DURATION * 0.4); 
-                    log("Receiving stream...");
-                }
-            } 
-            else if (rxState === 'RECEIVING') {
-                if (now >= nextSampleTime) {
-                    if (mag1 > mag0 && mag1 > MAG_THRESHOLD - 30) {
-                        receivedBits.push(1);
-                    } else if (mag0 > MAG_THRESHOLD - 30) {
-                        receivedBits.push(0);
-                    } else {
-                        // End of transmission
-                        log(`Stream ended. Bits collected: ${receivedBits.length}`);
-                        rxState = 'IDLE';
-                        processReceivedData(receivedBits);
-                        return;
-                    }
-                    nextSampleTime += BIT_DURATION;
-                }
-            }
-        }
-
-        /* =========================================================================
-           6. VISUALIZER (Purple Neon Theme)
-           ========================================================================= */
-        function drawVisualizer(dataArray, sampleRate) {
+        function drawVisualizer() {
+            if(!isListening) return;
+            requestAnimationFrame(drawVisualizer);
+            
             const width = rxVisualizer.width;
             const height = rxVisualizer.height;
             canvasCtx.fillStyle = '#000000';
             canvasCtx.fillRect(0, 0, width, height);
 
-            // Visualize 17000Hz to 20000Hz (Ultrasound range)
-            const startFreq = 17000;
-            const endFreq = 20000;
-            const startBin = Math.round((startFreq * FFT_SIZE) / sampleRate);
-            const endBin = Math.round((endFreq * FFT_SIZE) / sampleRate);
-            const numBins = endBin - startBin;
+            const numBins = 20;
             const barWidth = width / numBins;
 
             for (let i = 0; i < numBins; i++) {
-                const mag = dataArray[startBin + i];
-                const barHeight = (mag / 255) * height;
+                const mag = visualizerMags[i];
+                const barHeight = Math.min((mag / 150) * height, height);
                 
-                const currentFreq = ((startBin + i) * sampleRate) / FFT_SIZE;
-                
-                // Color mapping to Black/Purple theme
-                if (Math.abs(currentFreq - FREQ_SYNC) < 100) canvasCtx.fillStyle = '#00ffcc'; // Sync = Teal/Success
-                else if (Math.abs(currentFreq - FREQ_0) < 100) canvasCtx.fillStyle = '#d8bfd8'; // 0 = Light Purple
-                else if (Math.abs(currentFreq - FREQ_1) < 100) canvasCtx.fillStyle = '#b829ff'; // 1 = Neon Purple
-                else canvasCtx.fillStyle = '#4b0082'; // Background Noise = Dark Indigo
+                if(i === 0) canvasCtx.fillStyle = '#00ffcc'; // START
+                else if (i === 1 || i === 2) canvasCtx.fillStyle = '#aaaaaa'; // CLK
+                else if (i === 19) canvasCtx.fillStyle = '#ff3366'; // END
+                else canvasCtx.fillStyle = '#b829ff'; // DATA
                 
                 canvasCtx.fillRect(i * barWidth, height - barHeight, barWidth - 1, barHeight);
             }
         }
 
         /* =========================================================================
-           7. DATA PARSING & UI UPDATES
+           5. DATA PAYLOAD PROCESSING & UI
            ========================================================================= */
-        function processReceivedData(bits) {
-            try {
-                const bytes = decodePayloadBits(bits);
-                if (bytes.length < 3) throw new Error("Noise interference. Packet too small.");
+        function processPayload(nibbles) {
+            if(nibbles.length < 4) {
+                log("<span style='color:var(--error)'>Decode Failed: Packet incomplete.</span>");
+                document.getElementById('rxOutputText').innerText = "Decode failed. Packet too short.";
+                return;
+            }
+            
+            let bytes = [];
+            for(let i=0; i<nibbles.length; i+=2) {
+                if(i+1 < nibbles.length) {
+                    bytes.push( (nibbles[i] << 4) | nibbles[i+1] );
+                }
+            }
+            
+            let expectedChecksum = bytes.pop(); 
+            let calcChecksum = 0;
+            for(let b of bytes) calcChecksum ^= b;
+            
+            if(calcChecksum !== expectedChecksum) {
+                log("<span style='color:var(--error)'>Warning: Checksum mismatch! Corrupt data.</span>");
+            } else {
+                log("<span style='color:var(--success)'>Checksum Verified! Data intact.</span>");
+            }
+            
+            if(bytes.length < 3) return;
+            
+            let typeFlag = bytes[0];
+            let payloadLen = (bytes[1] << 8) | bytes[2];
+            let payloadBytes = bytes.slice(3, 3 + payloadLen);
 
-                const typeFlag = bytes[0]; 
-                const payloadLen = (bytes[1] << 8) | bytes[2];
-                const payloadBytes = bytes.slice(3, 3 + payloadLen);
-
-                if (typeFlag === 0) {
-                    const text = new TextDecoder().decode(payloadBytes);
-                    document.getElementById('rxOutputText').innerText = text;
-                    document.getElementById('rxCanvasOutput').style.display = 'none';
-                    document.getElementById('rxOutputText').style.display = 'block';
-                    log(`SUCCESS: Decoded text message.`);
-                } else if (typeFlag === 1) {
-                    const canvasOut = document.getElementById('rxCanvasOutput');
-                    const ctxOut = canvasOut.getContext('2d');
-                    const imgData = ctxOut.createImageData(32, 32);
-                    
-                    let bitIdx = 0;
-                    for (let i = 0; i < payloadBytes.length; i++) {
-                        let b = payloadBytes[i];
-                        for (let j = 7; j >= 0; j--) {
-                            if (bitIdx < 1024) { 
-                                // Map 1-bit mono to Black/Purple theme
-                                const isWhite = ((b >> j) & 1) === 1;
-                                const pixelIdx = bitIdx * 4;
-                                imgData.data[pixelIdx]     = isWhite ? 184 : 0; // R (Neon purple / Black)
-                                imgData.data[pixelIdx + 1] = isWhite ? 41  : 0; // G
-                                imgData.data[pixelIdx + 2] = isWhite ? 255 : 0; // B
-                                imgData.data[pixelIdx + 3] = 255;               // A
-                                bitIdx++;
-                            }
+            if (typeFlag === 0) {
+                const text = new TextDecoder().decode(new Uint8Array(payloadBytes));
+                document.getElementById('rxOutputText').innerText = text;
+                log(`<span style='color:var(--success)'>SUCCESS: Decoded text message.</span>`);
+            } else if (typeFlag === 1) {
+                const canvasOut = document.getElementById('rxCanvasOutput');
+                const ctxOut = canvasOut.getContext('2d');
+                const imgData = ctxOut.createImageData(32, 32);
+                
+                let bitIdx = 0;
+                for (let i = 0; i < payloadBytes.length; i++) {
+                    let b = payloadBytes[i];
+                    for (let j = 7; j >= 0; j--) {
+                        if (bitIdx < 1024) { 
+                            const isWhite = ((b >> j) & 1) === 1;
+                            const pixelIdx = bitIdx * 4;
+                            imgData.data[pixelIdx]     = isWhite ? 184 : 0; 
+                            imgData.data[pixelIdx + 1] = isWhite ? 41  : 0; 
+                            imgData.data[pixelIdx + 2] = isWhite ? 255 : 0; 
+                            imgData.data[pixelIdx + 3] = 255;               
+                            bitIdx++;
                         }
                     }
-                    ctxOut.putImageData(imgData, 0, 0);
-                    document.getElementById('rxOutputText').style.display = 'none';
-                    canvasOut.style.display = 'block';
-                    log(`SUCCESS: Decoded Image.`);
                 }
-            } catch (e) {
-                log(`Parse Failed: ${e.message}`);
-                document.getElementById('rxOutputText').innerText = "Decode failed. Try again, closer.";
+                ctxOut.putImageData(imgData, 0, 0);
+                document.getElementById('rxOutputText').style.display = 'none';
+                canvasOut.style.display = 'block';
+                log(`<span style='color:var(--success)'>SUCCESS: Decoded Image.</span>`);
             }
         }
 
         /* =========================================================================
-           8. IMAGE DOWNSCALING
+           6. IMAGE DOWNSCALER (Transmitter side)
            ========================================================================= */
-        let preparedImageBytes = null;
-
         document.getElementById('txFile').addEventListener('change', (e) => {
             const file = e.target.files[0];
             if (!file) return;
@@ -644,7 +631,7 @@
                 ctx.drawImage(img, 0, 0, 32, 32);
                 const imgData = ctx.getImageData(0, 0, 32, 32);
                 
-                const monoBytes = new Uint8Array(128); // 1024 bits
+                const monoBytes = new Uint8Array(128);
                 let bitIdx = 0;
                 
                 for (let i = 0; i < imgData.data.length; i += 4) {
@@ -662,41 +649,37 @@
                     bitIdx++;
                 }
                 ctx.putImageData(imgData, 0, 0);
-                preparedImageBytes = monoBytes;
+                preparedImageBytes = Array.from(monoBytes);
                 document.getElementById('txText').value = ""; 
             };
             img.src = URL.createObjectURL(file);
         });
 
         /* =========================================================================
-           9. BUTTON LISTENERS
+           7. BUTTON LISTENERS
            ========================================================================= */
         document.getElementById('btnSend').addEventListener('click', () => {
             const text = document.getElementById('txText').value;
-            let typeFlag, payloadBytes;
+            let isText, payload;
 
             if (text.length > 0) {
-                typeFlag = 0; 
-                payloadBytes = new TextEncoder().encode(text);
+                isText = true; 
+                payload = Array.from(new TextEncoder().encode(text));
             } else if (preparedImageBytes) {
-                typeFlag = 1; 
-                payloadBytes = preparedImageBytes;
+                isText = false; 
+                payload = preparedImageBytes;
             } else {
                 alert("Please type a message or choose an image.");
                 return;
             }
 
             document.getElementById('btnSend').disabled = true;
-            const bits = createPayloadBits(typeFlag, payloadBytes);
-            transmitJibberishSignal(bits);
+            transmitProtocol(payload, isText);
         });
 
         document.getElementById('btnListen').addEventListener('click', startListening);
         document.getElementById('btnStopListen').addEventListener('click', stopListening);
 
-        // Init visualizer canvas
-        rxVisualizer.width = rxVisualizer.clientWidth;
-        rxVisualizer.height = rxVisualizer.clientHeight;
 
     </script>
 </body>
